@@ -1,16 +1,19 @@
-from langgraph.graph import StateGraph, END
-from typing import TypedDict
-import uuid
-from agents.orchestrator.cognitive_state import CognitiveState
-
 import sys
 from pathlib import Path
-sys.path.append(str(Path(__file__).resolve().parents[2]))
+import uuid
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from langgraph.graph import StateGraph, END
+from agents.orchestrator.cognitive_state import CognitiveState
+
 from agents.monitoring_agent.monitoring_subgraph import create_monitoring_subgraph
 from agents.root_cause_agent.rca_subgraph import create_rca_subgraph
 from agents.optimization_agent.optimization_subgraph import create_optimization_subgraph
 from agents.recovery_agent.recovery_subgraph import create_recovery_subgraph
-
 # --- Subgraph Node Placeholders ---
 
 def hitl_escalation_node(state: CognitiveState):
@@ -84,10 +87,12 @@ def create_cognitive_graph():
     return workflow.compile()
 
 if __name__ == "__main__":
+    from agents.root_cause_agent.rca_subgraph import _fx_traffic
+
     app = create_cognitive_graph()
     initial_state = {
         "incident_id": str(uuid.uuid4()),
-        "raw_signals": {"metrics": {"memory_pressure": 0.95}},
+        "raw_signals": _fx_traffic(),
         "active_patterns": [],
         "ttf_estimate": None,
         "risk_score": None,
@@ -105,12 +110,15 @@ if __name__ == "__main__":
         "verification_success": False,
         "escalation_flag": False,
         "escalation_reason": None,
-        "consensus_state": None
+        "consensus_state": None,
     }
     result = app.invoke(initial_state)
     print("--- Final State ---")
     print(f"Incident Declared: {result.get('incident_declared')}")
     print(f"Root Cause: {result.get('root_cause_declared')}")
     if result.get("selected_plan"):
-        print(f"Selected Strategy: {result['selected_plan'].strategy_id}")
+        plan = result["selected_plan"]
+        sid = plan["strategy_id"] if isinstance(plan, dict) else plan.strategy_id
+        print(f"Selected Strategy: {sid}")
     print(f"Execution Success: {result.get('execution_success')}")
+    print(f"Verification Success: {result.get('verification_success')}")

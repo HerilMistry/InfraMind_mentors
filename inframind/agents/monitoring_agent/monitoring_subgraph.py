@@ -1,5 +1,3 @@
-
-
 import os
 import json
 import time
@@ -29,23 +27,7 @@ MAD_MIN_HISTORY = 3
 MAD_Z_THRESHOLD = 3.5
 MAD_MIN_DELTA = {
     "cpu": 15.0,               # at least +15 percentage points above baseline
-    "memory_pressure": 0.05,   ""
-Monitoring subgraph - same 6 nodes, same edges, real logic inside.
-
-Design stance (this is your defence):
-  Prometheus alert rules answer: "did ONE metric cross ONE threshold?"
-  The monitoring agent answers:  "given ALL signals + recent changes + history,
-  is something wrong, how sure am I, how long do we have, and what is the evidence?"
-It sits ON TOP of Prometheus (and logs, deploy events, heartbeats, per-host data).
-It does not replace Alertmanager; it handles what rules structurally can't:
-  1. Silent failures  (nothing red, but something is dead/stale/diverged)
-  2. Slow burns       (below threshold today, certain failure in 1h)
-  3. Correlation      (deploy + one odd host + log burst = one story, not 3 pages)
-  4. Evidence trail   (every verdict carries the reasons, for the postmortem)
-
-No change to CognitiveState needed: all new data lives inside raw_signals
-(a plain dict), under raw_signals["analysis"].
-""# at least +5 percentage points
+    "memory_pressure": 0.05,   # at least +5 percentage points
     "disk_used_ratio": 0.05,   # at least +5 percentage points
 }
 
@@ -69,28 +51,37 @@ WEIGHTS = {
 
 # ---------------------------------------------------------------- helpers ---
 def _analysis(raw):
+    """Extract and initialize the analysis dictionary."""
     a = dict(raw.get("analysis", {}))
     a["evidence"] = list(a.get("evidence", []))
     return a
 
 
 def _note(a, node, msg):
+    """Add a note to the evidence log."""
     a["evidence"].append(f"[{node}] {msg}")
 
 
 def _prom_range(query, minutes=60, step="60s"):
+    """Fetch a range of Prometheus data for a given query."""
+    if not PROM_URL:
+        return []
     end = time.time()
     params = urllib.parse.urlencode(
         {"query": query, "start": end - minutes * 60, "end": end, "step": step}
     )
-    with urllib.request.urlopen(f"{PROM_URL}/api/v1/query_range?{params}", timeout=5) as r:
-        data = json.load(r)
-    res = data["data"]["result"]
-    return [(float(t), float(v)) for t, v in res[0]["values"]] if res else []
+    try:
+        with urllib.request.urlopen(f"{PROM_URL}/api/v1/query_range?{params}", timeout=5) as r:
+            data = json.load(r)
+        res = data["data"]["result"]
+        return [(float(t), float(v)) for t, v in res[0]["values"]] if res else []
+    except Exception as e:
+        print(f"[Error] Prometheus query failed: {e}")
+        return []
 
 
 def _slope_r2(series):
-    ""Least-squares slope (units per minute) and r^2 for [(ts, value)].""
+    """Calculate the least-squares slope and r^2 for a time series."""
     if len(series) < 5:
         return 0.0, 0.0
     t0 = series[0][0]
@@ -107,14 +98,14 @@ def _slope_r2(series):
 
 
 def _mad_spike(current, historical_values, min_delta):
-    ""
+    """
     Detect an unusually high current value against prior observations.
 
     Uses the median and Median Absolute Deviation (MAD), which are robust
     to outliers. The current observation must not be included in its own
     baseline.
     Returns (is_spike, baseline_median, upper_bound, modified_z_score).
-    ""
+    """
     values = [float(v) for v in historical_values if v is not None]
     if len(values) < MAD_MIN_HISTORY:
         return False, None, None, None
@@ -139,7 +130,7 @@ def _mad_spike(current, historical_values, min_delta):
 
 # ------------------------------------------------------------------ nodes ---
 def metric_observer_node(state: CognitiveState):
-    ""Collect from every source we have, normalise, and detect MISSING data.""
+    """Collect from every source we have, normalize, and detect missing data."""
     print("[Monitoring] Metric Observer collecting data...")
     raw = dict(state.get("raw_signals", {}) or {})
     metrics = dict(raw.get("metrics", {}))

@@ -1,17 +1,20 @@
-import time
-import random
+import html
+import json
 import os
-from datetime import datetime
+import random
+import time
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
+
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 
-import streamlit as st
-import pandas as pd
 import numpy as np
+import pandas as pd
 import requests
+import streamlit as st
 
 # ─── Page config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -28,30 +31,126 @@ if css_path.exists():
         st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
 
 # ─── Constants ────────────────────────────────────────────────────────────────
-API_BASE  = os.getenv("API_BASE",  "http://localhost:8000")
-PROM_BASE = os.getenv("PROM_BASE", "http://localhost:9090")
+API_BASE = os.getenv("API_BASE", "http://localhost:8080").rstrip("/")
+INFERENCE_BASE = os.getenv("INFERENCE_BASE", API_BASE).rstrip("/")
+PROM_BASE = os.getenv("PROM_BASE", "http://localhost:9090").rstrip("/")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+
+STAGE_LABELS = {
+    "[Monitoring]":   "log-monitoring",
+    "[RCA]":          "log-rca",
+    "[Optimization]": "log-optim",
+    "[Recovery]":     "log-recovery",
+}
+
+PIPELINE_STAGES = [
+    ("monitoring_subgraph", "👁", "Monitoring SubGraph  ·  6 cognitive nodes"),
+    ("rca_subgraph", "🔍", "Root Cause SubGraph  ·  7 cognitive nodes"),
+    ("optimization_subgraph", "⚖", "Optimization SubGraph  ·  7 cognitive nodes"),
+    ("recovery_subgraph", "⚕", "Recovery SubGraph  ·  7 cognitive nodes"),
+]
+
 
 # ─── Session State ────────────────────────────────────────────────────────────
 def _init_state():
     defaults = {
-        "agent_logs":          deque(maxlen=120),
-        "agent_stage":         0,
+        "agent_logs":          deque(maxlen=200),
         "incident_active":     False,
         "incident_id":         None,
         "incident_root_cause": None,
         "incident_strategy":   None,
+        "causal_graph":        {},
         "hitl_pending":        False,
         "hitl_approved":       None,
-        "metrics_history":     {k: deque(maxlen=60) for k in ["cpu","memory","latency","error_rate"]},
+        "metrics_history":     {k: deque(maxlen=60) for k in ["cpu", "memory", "latency", "error_rate"]},
         "last_tick":           0,
         "chat_messages":       [],
+        "pipeline_started":    False,
+        "pipeline_result":     None,
+        "pipeline_status":     "idle",
+        "pipeline_error":      None,
+        "completed_stages":    [],
+        "current_stage":       None,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
 
+
 _init_state()
+
+
+def trigger_pipeline():
+    try:
+        response = requests.post(
+            f"{API_BASE}/run",
+            timeout=10,
+        )
+        response.raise_for_status()
+        return response.json()
+    except requests.exceptions.RequestException as e:
+        st.error(f"Could not start pipeline: {e}")
+        return None
+
+
+def get_pipeline_status():
+    try:
+        response = requests.get(
+            f"{API_BASE}/status",
+            timeout=5,
+        )
+        response.raise_for_status()
+        return response.json()
+    except requests.exceptions.RequestException as e:
+        st.error(f"Could not retrieve pipeline status: {e}")
+        return None
+
+
+def _sync_status_data(status_data: dict):
+    """Apply backend /status payload to Streamlit session state."""
+    st.session_state["pipeline_status"] = status_data.get("status", "idle")
+    st.session_state["completed_stages"] = status_data.get("completed_stages") or []
+    st.session_state["current_stage"] = status_data.get("current_stage")
+
+    backend_logs = status_data.get("logs") or []
+    if backend_logs:
+        st.session_state["agent_logs"] = deque(
+            (tuple(item) for item in backend_logs),
+            maxlen=200,
+        )
+
+    if status_data.get("status") in ("done", "error"):
+        st.session_state["pipeline_result"] = status_data
+        st.session_state["pipeline_started"] = False
+
+        if status_data.get("status") == "done":
+            actual_result = status_data.get("result") or {}
+            st.session_state["incident_root_cause"] = actual_result.get("root_cause")
+            st.session_state["incident_strategy"] = actual_result.get("selected_plan")
+            st.session_state["causal_graph"] = actual_result.get("causal_graph") or {}
+            escalated = bool(actual_result.get("escalation_flag"))
+            st.session_state["hitl_pending"] = escalated
+            st.session_state["incident_active"] = escalated
+            st.session_state["pipeline_error"] = None
+        else:
+            st.session_state["pipeline_error"] = status_data.get("error")
+            st.session_state["incident_active"] = False
+            st.session_state["hitl_pending"] = False
+
+
+def refresh_pipeline_status(force: bool = False):
+    if not force and not st.session_state.get("pipeline_started"):
+        return
+
+    status_data = get_pipeline_status()
+    if status_data:
+        _sync_status_data(status_data)
+
+
+def _append_log(tag, msg):
+    ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    st.session_state["agent_logs"].append((ts, tag, msg))
+
 
 # ─── Metrics ──────────────────────────────────────────────────────────────────
 def _tick_metrics():
@@ -66,60 +165,6 @@ def _tick_metrics():
     h["latency"].append(round(random.gauss(340 if inc else 18, 12), 1))
     h["error_rate"].append(round(random.gauss(0.12 if inc else 0.01, 0.005), 4))
 
-# ─── Pipeline logs ────────────────────────────────────────────────────────────
-PIPELINE_LOGS = [
-    ("[Monitoring]", "Metric Observer collecting data from Prometheus..."),
-    ("[Monitoring]", "Pattern Detector found: ['Memory Spike Signature']"),
-    ("[Monitoring]", "Trend Analyzer computing momentum — mem +3.2% / min"),
-    ("[Monitoring]", "Forecast Agent predicts TTF: 15.0 min"),
-    ("[Monitoring]", "Risk Assessment Agent calculated risk: 0.91"),
-    ("[Monitoring]", "Consensus Reached — Incident Declared ✓"),
-    ("[RCA]",        "Observation Agent scoping incident..."),
-    ("[RCA]",        "Evidence Collector querying Loki + K8s API..."),
-    ("[RCA]",        "Log Investigator found OOMKilled events on inference-service"),
-    ("[RCA]",        "Causal Graph: Memory Spike → OOMKilled → Service Disruption"),
-    ("[RCA]",        "Hypothesis Generator: H1=Memory Leak (0.40), H2=Traffic Spike (0.60)"),
-    ("[RCA]",        "Hypothesis Verifier: Bayesian update — H2 posterior 0.95"),
-    ("[RCA]",        "Consensus Reached — Root Cause: Traffic Spike causing OOM (conf 0.95) ✓"),
-    ("[Optimization]","Strategy Generator building candidate plans..."),
-    ("[Optimization]","Cost Analysis: strat-scale=$25 / strat-restart=$5"),
-    ("[Optimization]","Safety Analysis: strat-scale=0.95 / strat-restart=0.60"),
-    ("[Optimization]","Pareto Ranking: strat-scale wins (safety × 100 − cost = 70)"),
-    ("[Optimization]","Consensus Reached — Selected: SCALE_UP inference-deployment → 5 replicas ✓"),
-    ("[Recovery]",   "Policy Validation: no maintenance window active ✓"),
-    ("[Recovery]",   "Recovery Planner: generating K8s JSON patch..."),
-    ("[Recovery]",   "Failure Simulator: kubectl --dry-run=server → PASS ✓"),
-    ("[Recovery]",   "Kubernetes Executor: applying patch to cluster..."),
-    ("[Recovery]",   "Recovery Verifier: latency stabilised at 22ms (baseline 18ms) ✓"),
-    ("[Recovery]",   "Consensus Reached — Incident RESOLVED ✓"),
-]
-
-STAGE_LABELS = {
-    "[Monitoring]":   "log-monitoring",
-    "[RCA]":          "log-rca",
-    "[Optimization]": "log-optim",
-    "[Recovery]":     "log-recovery",
-}
-
-def _append_log(tag, msg):
-    ts = datetime.utcnow().strftime("%H:%M:%S")
-    st.session_state["agent_logs"].append((ts, tag, msg))
-
-def _simulate_pipeline_step():
-    idx = st.session_state["agent_stage"]
-    if idx >= len(PIPELINE_LOGS):
-        return
-    tag, msg = PIPELINE_LOGS[idx]
-    _append_log(tag, msg)
-    st.session_state["agent_stage"] = idx + 1
-    if tag == "[RCA]" and "Root Cause" in msg:
-        st.session_state["incident_root_cause"] = "Traffic Spike causing OOM"
-    if tag == "[Optimization]" and "SCALE_UP" in msg:
-        st.session_state["incident_strategy"] = "SCALE_UP inference-deployment → 5 replicas"
-        st.session_state["hitl_pending"] = True
-    if tag == "[Recovery]" and "RESOLVED" in msg:
-        st.session_state["incident_active"] = False
-        st.session_state["hitl_pending"] = False
 
 # ─── Groq Chatbot ─────────────────────────────────────────────────────────────
 SYSTEM_PROMPT = """You are InfraMind Assistant, an expert AI embedded in the InfraMind Cognitive SRE Platform.
@@ -129,13 +174,14 @@ Key components:
 - Monitoring SubGraph: 6 cognitive nodes collecting Prometheus metrics, detecting patterns, forecasting failures
 - Root Cause Analysis (RCA) SubGraph: 7 nodes using causal graphs and Bayesian inference
 - Optimization SubGraph: 7 nodes doing cost/safety trade-off analysis with Pareto ranking
-- Recovery SubGraph: 7 nodes for policy validation, dry-run testing, Kubernetes patching
+- Recovery SubGraph: 7 nodes for policy validation, dry-run testing, simulated recovery planning
 
-The ML model is an IsolationForest trained for anomaly detection (val_f1=0.821, val_acc=0.893, stage=Staging).
+The ML model pipeline in mlops/ trains an IsolationForest for anomaly detection (val_f1=0.821, val_acc=0.893, stage=Staging).
 MLflow tracks experiments. Grafana/Prometheus handle observability.
 
 Answer questions about the pipeline, incidents, architecture, metrics, and how the system works.
 Be concise, accurate, and professional."""
+
 
 def call_groq(messages: list) -> str:
     if not GROQ_API_KEY:
@@ -161,6 +207,7 @@ def call_groq(messages: list) -> str:
         return "⚠️ Request timed out. Please try again."
     except Exception as e:
         return f"⚠️ Error: {str(e)}"
+
 
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
 with st.sidebar:
@@ -200,34 +247,45 @@ with st.sidebar:
 
     st.markdown("**Pipeline Controls**")
 
-    if st.button("🚨  Trigger Incident", use_container_width=True):
-        st.session_state["incident_active"]     = True
-        st.session_state["incident_id"]         = f"INC-{random.randint(1000,9999)}"
-        st.session_state["agent_stage"]         = 0
-        st.session_state["hitl_pending"]        = False
+    if st.button("🚀 Run Pipeline", use_container_width=True):
+        st.session_state["agent_logs"].clear()
+        st.session_state["incident_active"] = True
         st.session_state["incident_root_cause"] = None
-        st.session_state["incident_strategy"]   = None
-        for k in st.session_state["metrics_history"]:
-            st.session_state["metrics_history"][k].clear()
+        st.session_state["incident_strategy"] = None
+        st.session_state["causal_graph"] = {}
+        st.session_state["pipeline_result"] = None
+        st.session_state["pipeline_error"] = None
+        st.session_state["hitl_pending"] = False
+        st.session_state["hitl_approved"] = None
+        st.session_state["completed_stages"] = []
+        st.session_state["current_stage"] = "monitoring_subgraph"
+
+        result = trigger_pipeline()
+
+        if result:
+            st.session_state["incident_id"] = result["incident_id"]
+            st.session_state["pipeline_started"] = True
+            st.session_state["pipeline_status"] = "triggered"
+            st.success(f"Pipeline started: {result['incident_id']}")
+        else:
+            st.session_state["pipeline_started"] = False
+            st.session_state["incident_active"] = False
+            st.session_state["pipeline_status"] = "error"
 
     col1, col2 = st.columns(2)
     with col1:
-        if st.button("⏩ Step", use_container_width=True):
-            _simulate_pipeline_step()
+        if st.button("🔄 Refresh", use_container_width=True):
+            refresh_pipeline_status(force=True)
     with col2:
-        if st.button("⚡ Full Run", use_container_width=True):
-            for _ in PIPELINE_LOGS:
-                _simulate_pipeline_step()
-
-    if st.button("↺  Reset", use_container_width=True, type="secondary"):
-        for k in list(st.session_state.keys()):
-            del st.session_state[k]
-        st.rerun()
+        if st.button("↺ Reset", use_container_width=True, type="secondary"):
+            for k in list(st.session_state.keys()):
+                del st.session_state[k]
+            st.rerun()
 
     st.markdown("---")
     st.markdown("**Observability Links**")
-    grafana_url  = os.getenv("GRAFANA_URL",  "http://localhost:3000")
-    mlflow_url   = os.getenv("MLFLOW_URL",   "http://localhost:5000")
+    grafana_url = os.getenv("GRAFANA_URL", "http://localhost:3000")
+    mlflow_url = os.getenv("MLFLOW_URL", "http://localhost:5000")
     st.markdown(f"""
     <a class="link-item" href="{grafana_url}" target="_blank">📊 &nbsp;Grafana Dashboard</a>
     <a class="link-item" href="{PROM_BASE}" target="_blank">🔥 &nbsp;Prometheus</a>
@@ -235,14 +293,15 @@ with st.sidebar:
     <a class="link-item" href="{API_BASE}/docs" target="_blank">📖 &nbsp;API Reference</a>
     """, unsafe_allow_html=True)
 
-# ─── Main Content ─────────────────────────────────────────────────────────────
+# ─── Poll Backend Status & Update Metrics ─────────────────────────────────────
+refresh_pipeline_status()
 _tick_metrics()
 h = st.session_state["metrics_history"]
 
 # ── Page Header ──
-cpu_val = h["cpu"][-1]      if h["cpu"]      else 40.0
-mem_val = h["memory"][-1]   if h["memory"]   else 0.45
-lat_val = h["latency"][-1]  if h["latency"]  else 18.0
+cpu_val = h["cpu"][-1] if h["cpu"] else 40.0
+mem_val = h["memory"][-1] if h["memory"] else 0.45
+lat_val = h["latency"][-1] if h["latency"] else 18.0
 err_val = h["error_rate"][-1] if h["error_rate"] else 0.01
 
 inc_active = st.session_state["incident_active"]
@@ -251,6 +310,8 @@ st.markdown("""
 <div class="page-title">Infrastructure Intelligence</div>
 <div class="page-sub">Real-time cognitive monitoring · Autonomous remediation · AI-powered insights</div>
 """, unsafe_allow_html=True)
+
+st.write("Pipeline Status:", st.session_state["pipeline_status"])
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
 tab_overview, tab_pipeline, tab_inference, tab_chat = st.tabs([
@@ -261,61 +322,63 @@ tab_overview, tab_pipeline, tab_inference, tab_chat = st.tabs([
 # TAB 1 — OVERVIEW
 # ═══════════════════════════════════════════════════════
 with tab_overview:
-    # Metric row
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("CPU Usage",       f"{cpu_val:.1f}%",        delta=f"{cpu_val-40:.1f}%")
-    c2.metric("Memory Pressure", f"{mem_val*100:.1f}%",    delta=f"{(mem_val-0.45)*100:.1f}%")
-    c3.metric("Latency (p99)",   f"{lat_val:.0f} ms",      delta=f"{lat_val-18:.0f} ms")
-    c4.metric("Error Rate",      f"{err_val*100:.2f}%",    delta=f"{(err_val-0.01)*100:.2f}%")
+    c1.metric("CPU Usage", f"{cpu_val:.1f}%", delta=f"{cpu_val-40:.1f}%")
+    c2.metric("Memory Pressure", f"{mem_val*100:.1f}%", delta=f"{(mem_val-0.45)*100:.1f}%")
+    c3.metric("Latency (p99)", f"{lat_val:.0f} ms", delta=f"{lat_val-18:.0f} ms")
+    c4.metric("Error Rate", f"{err_val*100:.2f}%", delta=f"{(err_val-0.01)*100:.2f}%")
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # Chart
     if h["cpu"]:
         df_hist = pd.DataFrame({
-            "CPU %":        list(h["cpu"]),
-            "Memory %":     [v * 100 for v in h["memory"]],
+            "CPU %": list(h["cpu"]),
+            "Memory %": [v * 100 for v in h["memory"]],
             "Latency (ms)": list(h["latency"]),
         })
         st.line_chart(df_hist, use_container_width=True, height=220)
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # Status + model info
     left, right = st.columns([1, 1])
 
     with left:
-        if inc_active or st.session_state.get("incident_id"):
-            inc_id = st.session_state.get("incident_id", "—")
+        p_status = st.session_state.get("pipeline_status")
+        p_result = st.session_state.get("pipeline_result") or {}
+        actual_res = p_result.get("result") or {}
+        inc_id = st.session_state.get("incident_id", "—")
+
+        if p_status == "error":
+            st.error(f"⚠️ Pipeline failed: {st.session_state.get('pipeline_error') or 'Unknown error'}")
+        elif st.session_state.get("pipeline_started") or inc_active:
+            subtitle = (
+                actual_res.get("escalation_reason")
+                if st.session_state.get("hitl_pending")
+                else "High-severity anomaly detected · Cognitive pipeline running"
+            )
             st.markdown(f"""
             <div class="status-incident">
                 <div style="font-size:0.72rem;text-transform:uppercase;letter-spacing:0.1em;color:#EF4444;font-weight:700;margin-bottom:6px;">
                     🚨 Active Incident
                 </div>
-                <div style="font-size:1.2rem;font-weight:800;margin-bottom:4px;">{inc_id}</div>
-                <div style="font-size:0.82rem;color:#8892AA;">High-severity anomaly detected · Auto-remediation in progress</div>
+                <div style="font-size:1.2rem;font-weight:800;margin-bottom:4px;">{html.escape(str(inc_id))}</div>
+                <div style="font-size:0.82rem;color:#8892AA;">{html.escape(str(subtitle))}</div>
             </div>
             """, unsafe_allow_html=True)
-            if st.session_state.get("incident_root_cause"):
-                st.info(f"🔬 **Root Cause:** {st.session_state['incident_root_cause']}")
-            if st.session_state.get("incident_strategy"):
-                st.markdown("**Proposed Remediation:**")
-                st.code(st.session_state['incident_strategy'], language="yaml")
-            if st.session_state.get("hitl_pending"):
-                st.warning("⚠️ **Human-in-the-Loop: Approval Required**")
-                b1, b2 = st.columns(2)
-                if b1.button("✅ Approve & Execute", type="primary", use_container_width=True):
-                    st.session_state["hitl_pending"] = False
-                    st.session_state["hitl_approved"] = True
-                    _append_log("[Recovery]", "HITL approval received. Executing remediation...")
-                    for _ in range(6):
-                        _simulate_pipeline_step()
-                    st.rerun()
-                if b2.button("❌ Reject", use_container_width=True):
-                    st.session_state["hitl_pending"] = False
-                    st.session_state["hitl_approved"] = False
-                    _append_log("[Recovery]", "HITL action REJECTED. Incident escalated.")
-                    st.rerun()
+        elif p_status == "done" and actual_res:
+            resolved = bool(actual_res.get("verification_success"))
+            banner_title = "Incident Resolved (Simulated)" if resolved else "Pipeline Completed"
+            banner_sub = (
+                f"Incident {inc_id} · Execution: {actual_res.get('execution_success')} · "
+                f"Verified: {actual_res.get('verification_success')}"
+            )
+            st.markdown(f"""
+            <div class="status-nominal">
+                <span class="icon">✅</span>
+                <div class="title">{banner_title}</div>
+                <div class="sub">{html.escape(banner_sub)}</div>
+            </div>
+            """, unsafe_allow_html=True)
         else:
             st.markdown("""
             <div class="status-nominal">
@@ -325,16 +388,43 @@ with tab_overview:
             </div>
             """, unsafe_allow_html=True)
 
+        if st.session_state.get("incident_root_cause"):
+            st.info(f"🔬 **Root Cause:** {st.session_state['incident_root_cause']}")
+
+        if st.session_state.get("incident_strategy"):
+            st.markdown("**Selected Remediation Plan:**")
+            strategy = st.session_state["incident_strategy"]
+            if isinstance(strategy, (dict, list)):
+                st.code(json.dumps(strategy, indent=2), language="json")
+            else:
+                st.code(str(strategy), language="yaml")
+
+        if st.session_state.get("hitl_pending"):
+            st.warning("⚠️ **Human-in-the-Loop: Approval Required**")
+            b1, b2 = st.columns(2)
+            if b1.button("✅ Approve & Acknowledge", type="primary", use_container_width=True):
+                st.session_state["hitl_pending"] = False
+                st.session_state["hitl_approved"] = True
+                st.session_state["incident_active"] = False
+                _append_log("[Recovery]", "HITL approval recorded by operator.")
+                st.rerun()
+            if b2.button("❌ Reject", use_container_width=True):
+                st.session_state["hitl_pending"] = False
+                st.session_state["hitl_approved"] = False
+                st.session_state["incident_active"] = False
+                _append_log("[Recovery]", "HITL action REJECTED by operator.")
+                st.rerun()
+
     with right:
         st.markdown("""
         <div class="mlflow-badge">🧪 MLflow · Last Run</div>
         """, unsafe_allow_html=True)
         mlflow_data = {
-            "Experiment":  "inframind-anomaly-detection",
-            "Model":       "IsolationForest",
-            "Val F1":      "0.821",
-            "Val Acc":     "0.893",
-            "Stage":       "Staging",
+            "Experiment": "inframind-anomaly-detection",
+            "Model": "IsolationForest",
+            "Val F1": "0.821",
+            "Val Acc": "0.893",
+            "Stage": "Staging",
         }
         st.dataframe(pd.DataFrame([mlflow_data]), use_container_width=True, hide_index=True)
         st.markdown("<br>", unsafe_allow_html=True)
@@ -345,6 +435,11 @@ with tab_overview:
             <span class="stat-pill yellow">Staging</span>
         </div>
         """, unsafe_allow_html=True)
+
+    if st.session_state["pipeline_result"]:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.subheader("Pipeline Result")
+        st.json(st.session_state["pipeline_result"])
 
 # ═══════════════════════════════════════════════════════
 # TAB 2 — PIPELINE
@@ -360,35 +455,33 @@ with tab_pipeline:
         </div>
         """, unsafe_allow_html=True)
 
-        stage = st.session_state["agent_stage"]
+        completed = set(st.session_state.get("completed_stages") or [])
+        current = st.session_state.get("current_stage")
 
-        def _flow_row(icon, label, done_idx):
-            if stage > done_idx:
+        def _flow_row(stage_key, icon, label):
+            if stage_key in completed:
                 st.markdown(f'<div class="flow-row"><span class="step-done">✅ {icon} {label}</span></div>', unsafe_allow_html=True)
-            elif stage == done_idx:
+            elif current == stage_key:
                 st.markdown(f'<div class="flow-row"><span class="step-active">⚡ {icon} {label} — running...</span></div>', unsafe_allow_html=True)
             else:
                 st.markdown(f'<div class="flow-row"><span class="step-pending">◯ {icon} {label}</span></div>', unsafe_allow_html=True)
             st.markdown('<div style="margin-left:16px;color:#2D3748;font-size:0.8rem;padding:2px 0;">│</div>', unsafe_allow_html=True)
 
-        _flow_row("👁", "Monitoring SubGraph  ·  6 cognitive nodes", 6)
-        _flow_row("🔍", "Root Cause SubGraph  ·  7 cognitive nodes", 13)
-        _flow_row("⚖", "Optimization SubGraph  ·  7 cognitive nodes", 18)
-        _flow_row("⚕", "Recovery SubGraph  ·  7 cognitive nodes", 24)
+        for stage_key, icon, label in PIPELINE_STAGES:
+            _flow_row(stage_key, icon, label)
 
-        if st.session_state.get("incident_root_cause"):
+        causal_graph = st.session_state.get("causal_graph") or {}
+        if causal_graph:
             st.markdown("---")
             st.markdown("""
             <div class="section-heading" style="font-size:0.95rem;">
                 <div class="icon">🕸</div> Causal Graph
             </div>
             """, unsafe_allow_html=True)
-            for node in [
-                "Traffic Spike  →  Memory Spike",
-                "Memory Spike   →  OOMKilled",
-                "OOMKilled      →  Service Disruption",
-            ]:
-                st.markdown(f'<div class="causal-node">⚡ {node}</div>', unsafe_allow_html=True)
+            for cause, effects in causal_graph.items():
+                for effect in effects:
+                    edge_label = html.escape(f"{cause}  →  {effect}")
+                    st.markdown(f'<div class="causal-node">⚡ {edge_label}</div>', unsafe_allow_html=True)
 
     with right_p:
         st.markdown("""
@@ -400,17 +493,18 @@ with tab_pipeline:
         logs = list(st.session_state["agent_logs"])
         if logs:
             rendered = ""
-            for ts, tag, msg in logs[-30:]:
+            for ts, tag, msg in logs[-50:]:
                 css_class = STAGE_LABELS.get(tag, "")
                 rendered += (
-                    f'<span class="log-ts">[{ts}]</span> '
-                    f'<span class="{css_class}">{tag}</span> {msg}<br>'
+                    f'<span class="log-ts">[{html.escape(str(ts))}]</span> '
+                    f'<span class="{css_class}">{html.escape(str(tag))}</span> '
+                    f'{html.escape(str(msg))}<br>'
                 )
             st.markdown(f'<div class="terminal-box">{rendered}</div>', unsafe_allow_html=True)
         else:
             st.markdown(
-                '<div class="terminal-box">No agent activity yet.<br>Trigger an incident from the sidebar to start the pipeline.</div>',
-                unsafe_allow_html=True
+                '<div class="terminal-box">No agent activity yet.<br>Click "Run Pipeline" in the sidebar to trigger the backend orchestrator.</div>',
+                unsafe_allow_html=True,
             )
 
 # ═══════════════════════════════════════════════════════
@@ -430,29 +524,29 @@ with tab_inference:
             "Payload",
             value="Check if this service is under load.",
             height=120,
-            label_visibility="collapsed"
+            label_visibility="collapsed",
         )
         if st.button("Send to Inference API →", use_container_width=True):
             try:
                 resp = requests.post(
-                    f"{API_BASE}/predict",
+                    f"{INFERENCE_BASE}/predict",
                     json={"input_text": test_input},
-                    timeout=5
+                    timeout=5,
                 )
+                resp.raise_for_status()
                 st.json(resp.json())
             except Exception as e:
-                st.error(f"API unreachable: {e}")
+                st.error(f"Inference API error ({INFERENCE_BASE}/predict): {e}")
 
     with info_col:
-        st.markdown("""
+        st.markdown(f"""
         <div style="padding:20px;background:rgba(99,102,241,0.06);border:1px solid rgba(99,102,241,0.15);border-radius:14px;">
             <div style="font-size:0.72rem;text-transform:uppercase;letter-spacing:0.1em;color:#6366F1;font-weight:700;margin-bottom:12px;">Inference Service</div>
             <div style="font-size:0.85rem;color:#8892AA;line-height:1.7;">
-                Sends payloads to the <strong style="color:#F0F4FF">FastAPI inference service</strong>.
-                The model returns anomaly predictions using IsolationForest.<br><br>
-                <strong style="color:#F0F4FF">Endpoint:</strong> <code style="color:#818CF8">/predict</code><br>
+                Sends payloads to the FastAPI <code style="color:#818CF8">/predict</code> endpoint.<br><br>
+                <strong style="color:#F0F4FF">Target URL:</strong> <code style="color:#818CF8">{html.escape(INFERENCE_BASE)}/predict</code><br>
                 <strong style="color:#F0F4FF">Method:</strong> POST<br>
-                <strong style="color:#F0F4FF">Model:</strong> IsolationForest (Staging)
+                <strong style="color:#F0F4FF">Note:</strong> Calls the existing <code>predict_label</code> handler (or proxies to <code>INFERENCE_URL</code> when configured). IsolationForest training lives in <code>mlops/retraining/trainer.py</code>.
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -472,12 +566,10 @@ with tab_chat:
     </div>
     """, unsafe_allow_html=True)
 
-    # Render history
     for msg in st.session_state["chat_messages"]:
         with st.chat_message(msg["role"], avatar="🧠" if msg["role"] == "assistant" else "👤"):
             st.markdown(msg["content"])
 
-    # Suggested prompts (only when empty)
     if not st.session_state["chat_messages"]:
         st.markdown("""
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
@@ -499,7 +591,6 @@ with tab_chat:
                 st.session_state["chat_messages"].append({"role": "assistant", "content": reply})
                 st.rerun()
 
-    # Chat input
     if prompt := st.chat_input("Ask about the pipeline, agents, incidents…"):
         st.session_state["chat_messages"].append({"role": "user", "content": prompt})
         with st.chat_message("user", avatar="👤"):
@@ -515,7 +606,7 @@ with tab_chat:
             st.session_state["chat_messages"] = []
             st.rerun()
 
-# ─── Auto-refresh when incident active ────────────────────────────────────────
-if st.session_state.get("incident_active"):
-    time.sleep(0.5)
+# ─── Auto-refresh while backend pipeline is running ───────────────────────────
+if st.session_state.get("pipeline_started"):
+    time.sleep(0.8)
     st.rerun()
