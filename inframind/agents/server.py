@@ -1,28 +1,24 @@
-import sys
-from pathlib import Path
-import os
-import uuid
 import logging
+import os
 import threading
+import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+from typing import Any, Dict, Optional
 
 import requests
 import uvicorn
-from fastapi import FastAPI, BackgroundTasks
+from fastapi import BackgroundTasks, FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from agents.monitoring_agent.monitoring_subgraph import create_monitoring_subgraph
+from agents.optimization_agent.optimization_subgraph import create_optimization_subgraph
 from agents.orchestrator.cognitive_state import AtomicAction, ExecutionPlan
 from agents.orchestrator.langgraph_flow import create_cognitive_graph
-from agents.monitoring_agent.monitoring_subgraph import create_monitoring_subgraph
-from agents.root_cause_agent.rca_subgraph import create_rca_subgraph, _fx_traffic
-from agents.optimization_agent.optimization_subgraph import create_optimization_subgraph
 from agents.recovery_agent.recovery_subgraph import create_recovery_subgraph
+from agents.root_cause_agent.rca_subgraph import create_rca_subgraph
+from agents.shared.cluster_api import ClusterAPI
+from agents.shared.fixtures import traffic_surge_incident
 from services.inference_service.app.models.dummy_model import predict_label
 
 logging.basicConfig(level=logging.INFO)
@@ -45,7 +41,13 @@ class PredictRequest(BaseModel):
     input_text: str = ""
 
 
+class ApprovalRequest(BaseModel):
+    approved: bool
+    note: Optional[str] = None
+
+
 _status_lock = threading.Lock()
+_incident_states: Dict[str, Dict[str, Any]] = {}
 pipeline_status: Dict[str, Any] = {
     "status": "idle",
     "incident_id": None,
@@ -56,6 +58,14 @@ pipeline_status: Dict[str, Any] = {
     "result": None,
     "error": None,
 }
+
+
+def _pipeline_mode() -> str:
+    return os.getenv("PIPELINE_MODE", "fixture").strip().lower()
+
+
+def _target_namespace() -> str:
+    return os.getenv("TARGET_NAMESPACE", "prod").strip() or "prod"
 
 
 def _to_plain(obj: Any) -> Any:
@@ -86,8 +96,17 @@ def build_initial_state(
     incident_id: str,
     raw_signals: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build full CognitiveState initialized with the backend demo incident when omitted."""
-    signals = raw_signals if raw_signals is not None else _fx_traffic()
+    """Initialize CognitiveState using fixture or live cluster snapshot based on PIPELINE_MODE."""
+    if raw_signals is not None:
+        signals = raw_signals
+    elif _pipeline_mode() == "live":
+        signals = ClusterAPI.snapshot(
+            namespace=_target_namespace(),
+            service="inference-service",
+        )
+    else:
+        signals = traffic_surge_incident()
+
     return {
         "incident_id": incident_id,
         "raw_signals": signals,
@@ -159,7 +178,7 @@ def _record_stage_logs(stage_name: str, delta: Dict[str, Any]) -> None:
         )
     elif stage_name == "hitl":
         _append_log(
-            "[Recovery]",
+            "[HITL]",
             f"HITL Escalation triggered: {delta.get('escalation_reason') or 'Operator review required'}",
         )
 
@@ -176,6 +195,30 @@ def _next_stage_after(stage_name: str, state: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _summarize_result(state: Dict[str, Any]) -> Dict[str, Any]:
+    raw_out = state.get("raw_signals") or {}
+    root_cause = state.get("root_cause_declared")
+    return {
+        "incident_declared": bool(state.get("incident_declared")),
+        "risk_score": state.get("risk_score"),
+        "ttf_estimate": state.get("ttf_estimate"),
+        "active_patterns": list(state.get("active_patterns") or []),
+        "root_cause": root_cause if root_cause else None,
+        "causal_graph": _to_plain(state.get("causal_graph") or {}),
+        "selected_plan": _to_plain(state.get("selected_plan")),
+        "validation_status": bool(state.get("validation_status")),
+        "dry_run_success": bool(state.get("dry_run_success")),
+        "execution_success": bool(state.get("execution_success")),
+        "verification_success": bool(state.get("verification_success")),
+        "escalation_flag": bool(state.get("escalation_flag")),
+        "escalation_reason": state.get("escalation_reason"),
+        "consensus_state": state.get("consensus_state"),
+        "rca_report": _to_plain(raw_out.get("rca_report")),
+        "opt_report": _to_plain(raw_out.get("opt_report")),
+        "recovery_report": _to_plain(raw_out.get("recovery_report")),
+    }
+
+
 def run_pipeline(incident_id: str, raw_signals: Optional[Dict[str, Any]] = None) -> None:
     with _status_lock:
         pipeline_status.update({
@@ -188,7 +231,7 @@ def run_pipeline(incident_id: str, raw_signals: Optional[Dict[str, Any]] = None)
             "result": None,
         })
 
-    _append_log("[Monitoring]", f"Pipeline started for incident {incident_id}")
+    _append_log("[Monitoring]", f"Pipeline started for incident {incident_id} (mode={_pipeline_mode()})")
 
     try:
         graph = create_cognitive_graph()
@@ -208,34 +251,14 @@ def run_pipeline(incident_id: str, raw_signals: Optional[Dict[str, Any]] = None)
                         pipeline_status["completed_stages"].append(stage_name)
                     pipeline_status["current_stage"] = next_stage
 
-        raw_out = final_state.get("raw_signals") or {}
-        selected_plan = _to_plain(final_state.get("selected_plan"))
-        root_cause = final_state.get("root_cause_declared")
-
+        summary = _summarize_result(final_state)
         with _status_lock:
+            _incident_states[incident_id] = final_state
             pipeline_status.update({
                 "status": "done",
                 "last_run": incident_id,
                 "current_stage": None,
-                "result": {
-                    "incident_declared": bool(final_state.get("incident_declared")),
-                    "risk_score": final_state.get("risk_score"),
-                    "ttf_estimate": final_state.get("ttf_estimate"),
-                    "active_patterns": list(final_state.get("active_patterns") or []),
-                    "root_cause": root_cause if root_cause else None,
-                    "causal_graph": _to_plain(final_state.get("causal_graph") or {}),
-                    "selected_plan": selected_plan,
-                    "validation_status": bool(final_state.get("validation_status")),
-                    "dry_run_success": bool(final_state.get("dry_run_success")),
-                    "execution_success": bool(final_state.get("execution_success")),
-                    "verification_success": bool(final_state.get("verification_success")),
-                    "escalation_flag": bool(final_state.get("escalation_flag")),
-                    "escalation_reason": final_state.get("escalation_reason"),
-                    "consensus_state": final_state.get("consensus_state"),
-                    "rca_report": _to_plain(raw_out.get("rca_report")),
-                    "opt_report": _to_plain(raw_out.get("opt_report")),
-                    "recovery_report": _to_plain(raw_out.get("recovery_report")),
-                },
+                "result": summary,
             })
 
     except Exception as e:
@@ -251,7 +274,66 @@ def run_pipeline(incident_id: str, raw_signals: Optional[Dict[str, Any]] = None)
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "inframind-orchestrator"}
+    return {
+        "status": "ok",
+        "service": "inframind-orchestrator",
+        "mode": _pipeline_mode(),
+        "namespace": _target_namespace(),
+    }
+
+
+@app.get("/cluster")
+def cluster():
+    mode = _pipeline_mode()
+    ns = _target_namespace()
+    if mode == "live":
+        return ClusterAPI.cluster_overview(namespace=ns)
+
+    fx = traffic_surge_incident()
+    pods = (fx.get("k8s") or {}).get("pods", [])
+    nodes = {p.get("node") for p in pods if p.get("node")}
+    with _status_lock:
+        current_status = pipeline_status.get("status")
+        current_res = pipeline_status.get("result") or {}
+
+    if current_status == "done" and current_res.get("verification_success"):
+        metrics = {
+            "cpu": 41.0,
+            "memory_pressure": 0.48,
+            "latency_ms": 22.0,
+            "error_rate": 0.0,
+        }
+        healthy = True
+    elif current_status in ("triggered", "running") or current_res.get("escalation_flag"):
+        fx_metrics = fx.get("metrics") or {}
+        metrics = {
+            "cpu": float(fx_metrics.get("cpu", 62.0)),
+            "memory_pressure": float(fx_metrics.get("memory_pressure", 0.97)),
+            "latency_ms": 340.0,
+            "error_rate": 0.12,
+        }
+        healthy = False
+    else:
+        metrics = {
+            "cpu": 40.0,
+            "memory_pressure": 0.45,
+            "latency_ms": 18.0,
+            "error_rate": 0.01,
+        }
+        healthy = True
+
+    return {
+        "mode": "fixture",
+        "namespace": (fx.get("k8s") or {}).get("namespace", ns),
+        "brain_namespace": "inframind",
+        "nodes_ready": len(nodes) or 1,
+        "nodes_total": len(nodes) or 1,
+        "pods_count": len(pods),
+        "pods_ready": len([p for p in pods if p.get("ready")]),
+        "agents_count": 4,
+        "healthy": healthy,
+        "metrics": metrics,
+    }
 
 
 @app.get("/status")
@@ -266,7 +348,7 @@ def status():
 
 @app.post("/run")
 def trigger_pipeline(background_tasks: BackgroundTasks, request: Optional[RunRequest] = None):
-    incident_id = (request.incident_id if request and request.incident_id else str(uuid.uuid4()))
+    incident_id = request.incident_id if (request and request.incident_id) else str(uuid.uuid4())
     raw_signals = request.raw_signals if request else None
 
     with _status_lock:
@@ -286,6 +368,76 @@ def trigger_pipeline(background_tasks: BackgroundTasks, request: Optional[RunReq
         "message": "Pipeline triggered",
         "incident_id": incident_id,
     }
+
+
+@app.post("/approve/{incident_id}")
+def approve_incident(incident_id: str, request: ApprovalRequest):
+    with _status_lock:
+        state = _incident_states.get(incident_id)
+        if state is None and pipeline_status.get("incident_id") != incident_id:
+            return JSONResponse(
+                content={"status": "error", "message": f"Unknown incident_id: {incident_id}"},
+                status_code=404,
+            )
+
+    if not request.approved:
+        _append_log(
+            "[HITL]",
+            f"Operator REJECTED incident {incident_id}" + (f": {request.note}" if request.note else ""),
+        )
+        with _status_lock:
+            if state is not None:
+                state["escalation_flag"] = True
+                state["consensus_state"] = "rejected_by_operator"
+            if pipeline_status.get("incident_id") == incident_id and pipeline_status.get("result"):
+                pipeline_status["result"]["escalation_flag"] = True
+                pipeline_status["result"]["consensus_state"] = "rejected_by_operator"
+            snapshot = {
+                **pipeline_status,
+                "completed_stages": list(pipeline_status["completed_stages"]),
+                "logs": list(pipeline_status["logs"]),
+            }
+        return {"status": "rejected", "incident_id": incident_id, "pipeline_status": snapshot}
+
+    _append_log(
+        "[HITL]",
+        f"Operator APPROVED incident {incident_id}" + (f": {request.note}" if request.note else ""),
+    )
+
+    if state is not None and state.get("selected_plan") and not state.get("execution_success"):
+        rec_graph = create_recovery_subgraph()
+        rec_out = rec_graph.invoke(dict(state))
+        if isinstance(rec_out, dict):
+            state.update(rec_out)
+            _record_stage_logs("recovery_subgraph", rec_out)
+        with _status_lock:
+            if "recovery_subgraph" not in pipeline_status["completed_stages"]:
+                pipeline_status["completed_stages"].append("recovery_subgraph")
+            state["escalation_flag"] = False
+            state["consensus_state"] = "approved_and_resolved" if state.get("verification_success") else "approved_recovery_failed"
+            _incident_states[incident_id] = state
+            if pipeline_status.get("incident_id") == incident_id:
+                pipeline_status["result"] = _summarize_result(state)
+            snapshot = {
+                **pipeline_status,
+                "completed_stages": list(pipeline_status["completed_stages"]),
+                "logs": list(pipeline_status["logs"]),
+            }
+        return {"status": "approved", "incident_id": incident_id, "pipeline_status": snapshot}
+
+    with _status_lock:
+        if state is not None:
+            state["escalation_flag"] = False
+            state["consensus_state"] = "approved_by_operator"
+        if pipeline_status.get("incident_id") == incident_id and pipeline_status.get("result"):
+            pipeline_status["result"]["escalation_flag"] = False
+            pipeline_status["result"]["consensus_state"] = "approved_by_operator"
+        snapshot = {
+            **pipeline_status,
+            "completed_stages": list(pipeline_status["completed_stages"]),
+            "logs": list(pipeline_status["logs"]),
+        }
+    return {"status": "approved", "incident_id": incident_id, "pipeline_status": snapshot}
 
 
 @app.post("/monitor")

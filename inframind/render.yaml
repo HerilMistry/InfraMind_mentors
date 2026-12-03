@@ -18,8 +18,12 @@ services:
     dockerfilePath: ./agents/orchestrator/Dockerfile
     plan: free
     envVars:
-      - key: PROM_URL
+      - key: PROMETHEUS_URL
         value: "http://prometheus:9090" # Needs actual prometheus host in production
+      - key: TARGET_NAMESPACE
+        value: "prod"
+      - key: PIPELINE_MODE
+        value: "fixture"
       - key: GROQ_API_KEY
         sync: false # Set via Render Dashboard
       - key: MLFLOW_TRACKING_URI

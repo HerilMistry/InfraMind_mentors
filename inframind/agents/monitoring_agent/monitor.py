@@ -2,7 +2,7 @@ import os
 import requests
 
 # Use environment variable for Prometheus URL, useful for Kubernetes deployment
-PROM_URL = os.environ.get("PROM_URL", "http://localhost:9090")
+PROM_URL = os.environ.get("PROMETHEUS_URL") or os.environ.get("PROM_URL", "http://localhost:9090")
 
 class Monitor:
 

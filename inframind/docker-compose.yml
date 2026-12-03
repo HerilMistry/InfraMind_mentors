@@ -20,13 +20,46 @@ services:
     depends_on:
       - prometheus
 
+  inference:
+    image: inframind/inference-service:latest
+    build:
+      context: ./services/inference_service
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - USE_MICRO_MODEL=false
+
   orchestrator:
     build:
       context: .
       dockerfile: agents/orchestrator/Dockerfile
+    ports:
+      - "8080:8080"
     env_file:
       - .env
     environment:
-      - PROM_URL=http://prometheus:9090
+      - PROMETHEUS_URL=http://prometheus:9090
+      - TARGET_NAMESPACE=prod
+      - PIPELINE_MODE=fixture
+      - INFERENCE_URL=http://inference:8000
     depends_on:
       - prometheus
+      - inference
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    environment:
+      - API_BASE=http://orchestrator:8080
+      - INFERENCE_BASE=http://inference:8000
+      - PROMETHEUS_PUBLIC_URL=http://localhost:9090
+      - GRAFANA_URL=http://localhost:3000
+    depends_on:
+      - orchestrator
+      - inference

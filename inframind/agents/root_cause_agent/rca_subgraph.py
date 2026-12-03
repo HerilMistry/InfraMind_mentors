@@ -662,6 +662,25 @@ def _actions(hid, svc, blamed, pods, tl):
     }.get(hid, [])
 
 
+DO_NOT_DO = {
+    "H1": ["restart_only (leak returns within hours)"],
+    "H2": [
+        "restart_only (OOM recurs under the same load)",
+        "rollback_deployment (code unchanged)",
+        "raise_memory_limit_only",
+    ],
+    "H3": ["restart_only (regression returns)"],
+    "H4": ["restart_callers (they are victims)", "scale_out_callers (more connection attempts)"],
+    "H5": ["restart_pods_on_same_node"],
+    "H6": ["restart_only (config still wrong)"],
+}
+K8S_GAP = {
+    "H1": "Kubernetes restarts the OOMKilled pod, which resets the leak and hides it.",
+    "H2": "OOMKilled looks identical to a leak; HPA may already be pinned at max.",
+    "H4": "Kubernetes marks the CALLERS NotReady; it can't tell caller from culprit.",
+}
+
+
 def rca_consensus_node(state: CognitiveState):
     hyps = state.get("active_hypotheses", [])
     raw = dict(state.get("raw_signals", {}) or {})
@@ -694,6 +713,10 @@ def rca_consensus_node(state: CognitiveState):
                   else f"Top two hypotheses within {margin:.2f}.") + (f" LLM suggested {llm_note['winner']}." if llm_note else "")
     report = {
         "root_cause": root, "confidence": top.confidence, "margin_to_runner_up": round(margin, 3),
+        "hypothesis_id": top.id,
+        "do_not_do": DO_NOT_DO.get(top.id, []),
+        "k8s_gap": K8S_GAP.get(top.id),
+        "blast_radius": {"victims": [rca["scope"]["service"]] if top.id == "H4" else [], "edges": {}},
         "blamed": [_pod_card(rca["pods"], n) for n in h["blamed"]],
         "patient_zero": rca["findings"]["patient_zero"],
         "evidence_for": [t for d, t in h["checks"] if d > 0],
@@ -729,82 +752,17 @@ def create_rca_subgraph():
     return workflow.compile()
 
 
-# ------------------------------------------------ demo incidents (fixtures) ---
-T0 = datetime(2026, 6, 13, 10, 5, tzinfo=timezone.utc).timestamp()
-
-
-def _pod(name, app, ver, restarts=0, term=None, ready=True, limit="2Gi", node="node-1"):
-    return {"name": name, "app": app, "node": node, "ready": ready, "restarts": restarts, "version": ver,
-            "limits": {"memory": limit}, "last_terminated": term}
-
-
-def _fx_traffic():
-    now, mem, rps = T0, [], []
-    for i in range(181):
-        m = 180 - i
-        base = 100 + 3 * math.sin(i / 7)
-        r = base * (1 + 2.2 * min(1, max(0, (40 - m) / 10))) if m <= 40 else base
-        t = now - m * 60
-        rps.append((t, r))
-        mem.append((t, min(0.99, 0.30 + 0.0021 * r)))
-    pods = [_pod("inference-service-7d9f-a1", "inference-service", "v5", 2, {"reason": "OOMKilled", "exitCode": 137, "ts": now - 30 * 60}),
-            _pod("inference-service-7d9f-b2", "inference-service", "v5", 1, {"reason": "OOMKilled", "exitCode": 137, "ts": now - 27 * 60}),
-            _pod("inference-service-7d9f-c3", "inference-service", "v5")]
-    logs = {"inference-service-7d9f-a1": [{"ts": now - 33 * 60, "line": "WARN memory usage 94% of limit"},
-                                          {"ts": now - 31 * 60, "line": "WARN memory usage 98% of limit"}],
-            "inference-service-7d9f-b2": [{"ts": now - 29 * 60, "line": "WARN memory usage 97% of limit"}]}
-    ev = [{"ts": now - 38 * 60, "reason": "ScalingLimited", "type": "Warning", "object": "horizontalpodautoscaler/inference-service",
-           "message": "the desired replica count is more than the maximum replica count"}]
-    return {"service": "inference-service", "now": now, "metrics": {"memory_pressure": 0.97, "cpu": 62},
-            "history": {"memory_pressure": mem, "rps": rps}, "events": [{"ts": now - 48 * 3600, "type": "deploy", "service": "inference-service", "version": "v5"}],
-            "k8s": {"namespace": "prod", "pods": pods, "events": ev, "logs": logs}}
-
-
-def _fx_leak():
-    now, mem, rps = T0, [], []
-    dep_age_h, rate = 28.23, 0.14
-    for i in range(181):
-        t = now - (180 - i) * 600
-        h = (t - (now - dep_age_h * 3600)) / 3600
-        mem.append((t, 0.30 + (0.14 * (h % ((0.97 - 0.30) / rate)) if h >= 0 else 0.0)))
-        rps.append((t, 100 + 25 * math.sin(2 * math.pi * t / 86400)))
-    pods = [_pod("inference-service-5c4d-k9", "inference-service", "v2.3.1", 5, {"reason": "OOMKilled", "exitCode": 137, "ts": now - 4.3 * 3600})]
-    logs = {"inference-service-5c4d-k9": [
-        {"ts": now - 20 * 60, "line": "WARN memory usage 90% of limit"},
-        {"ts": now - 4.3 * 3600 - 2, "line": "ERROR unhandled exception while handling request"},
-        {"ts": now - 4.3 * 3600 - 1, "line": 'File "/app/cache.py", line 88, in put'},
-        {"ts": now - 4.3 * 3600, "line": "MemoryError: Out of memory"}]}
-    return {"service": "inference-service", "now": now, "metrics": {"memory_pressure": mem[-1][1], "cpu": 40},
-            "history": {"memory_pressure": mem, "rps": rps},
-            "events": [{"ts": now - dep_age_h * 3600, "type": "deploy", "service": "inference-service", "version": "v2.3.1"}],
-            "k8s": {"namespace": "prod", "pods": pods, "events": [], "logs": logs}}
-
-
-def _fx_dependency():
-    now, mem, rps = T0, [], []
-    for i in range(61):
-        t = now - (60 - i) * 60
-        mem.append((t, 0.42 + 0.004 * math.sin(i)))
-        rps.append((t, 120 + 4 * math.sin(i / 3)))
-    pods = [_pod(f"checkout-6b8f-x{i}", "checkout", "v77", 0, None, ready=False, limit="1Gi") for i in range(1, 4)]
-    pods.append(_pod("redis-master-0", "redis-master", "7.2", 3, {"reason": "OOMKilled", "exitCode": 137, "ts": now - 14 * 60},
-                     ready=False, limit="512Mi", node="node-2"))
-    logs = {p["name"]: [{"ts": now - 13 * 60 + 20 * k, "line": "ERROR redis.exceptions.ConnectionError: Error 111 connecting to redis-master:6379. Connection refused."}
-                        for k in range(38)] + [{"ts": now - 60, "line": "INFO GET /healthz 503"}] for p in pods[:3]}
-    logs["redis-master-0"] = [{"ts": now - 15 * 60, "line": "# WARNING Can't save in background: fork: Cannot allocate memory"}]
-    ev = [{"ts": now - 12 * 60, "reason": "Unhealthy", "type": "Warning", "object": f"pod/{p['name']}",
-           "message": "Readiness probe failed: HTTP probe failed with statuscode: 503"} for p in pods[:3]]
-    ev.append({"ts": now - 10 * 60, "reason": "BackOff", "type": "Warning", "object": "pod/redis-master-0", "message": "Back-off restarting failed container"})
-    return {"service": "checkout", "now": now, "metrics": {"cpu": 35, "memory_pressure": 0.42, "synthetic_success_rate": 0.55},
-            "history": {"memory_pressure": mem, "rps": rps}, "events": [],
-            "k8s": {"namespace": "prod", "pods": pods, "events": ev, "logs": logs}}
-
-
 if __name__ == "__main__":
+    from agents.shared.fixtures import (
+        dependency_outage_incident,
+        memory_leak_incident,
+        traffic_surge_incident,
+    )
+
     app = create_rca_subgraph()
-    cases = {"1. Traffic surge OOMs the pods (looks like a leak, isn't)": (_fx_traffic, ["Memory Spike Signature"]),
-             "2. Real memory leak since a deploy (28h sawtooth)": (_fx_leak, ["Memory Spike Signature"]),
-             "3. Alert on checkout, culprit is redis-master-0": (_fx_dependency, ["Gray Failure"])}
+    cases = {"1. Traffic surge OOMs the pods (looks like a leak, isn't)": (traffic_surge_incident, ["Memory Spike Signature"]),
+             "2. Real memory leak since a deploy (28h sawtooth)": (memory_leak_incident, ["Memory Spike Signature"]),
+             "3. Alert on checkout, culprit is redis-master-0": (dependency_outage_incident, ["Gray Failure"])}
     for title, (fx, pats) in cases.items():
         print(f"\n{'=' * 8} {title}")
         out = app.invoke({"raw_signals": fx(), "active_patterns": pats, "incident_declared": True, "risk_score": 0.9})

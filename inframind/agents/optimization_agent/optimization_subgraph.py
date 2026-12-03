@@ -196,7 +196,7 @@ def strategy_generator_node(state: CognitiveState):
     cands, seen = [], set()
 
     def add(sid, plan_acts, origin):
-        key = tuple((a["action"], a["target"]) for a in plan_acts)
+        key = tuple((a["action"], a["target"]) for a in plan_acts if _meta(a["action"])["phase"] < 2)
         if plan_acts and key not in seen:
             seen.add(key)
             cands.append((sid, plan_acts, origin))
@@ -451,7 +451,7 @@ def _pods(app, n, restarts=0, ready=True, mem="2Gi"):
             for i in range(n)]
 
 
-def _fx_traffic():
+def optimizer_traffic_case():
     acts = [{"action": "scale_out", "target": "inference-service", "rationale": "absorb load"},
             {"action": "raise_hpa_max_replicas", "target": "inference-service"},
             {"action": "add_rate_limit_or_shed_load", "target": "inference-service"},
@@ -465,7 +465,7 @@ def _fx_traffic():
     return {"rca_report": rep, "rca": rca, "capacity": {"free_mem_mi": 3000}}, 12.0
 
 
-def _fx_dependency():
+def optimizer_dependency_case():
     acts = [{"action": "restore_dependency", "target": "redis-master-0", "rationale": "root of the outage"},
             {"action": "enable_circuit_breaker", "target": "checkout"},
             {"action": "investigate_dependency_resource_limits", "target": "redis-master-0"}]
@@ -478,7 +478,7 @@ def _fx_dependency():
     return {"rca_report": rep, "rca": rca}, None
 
 
-def _fx_leak():
+def optimizer_leak_case():
     acts = [{"action": "rollback_deployment", "target": "inference-service", "rationale": "leak aligned with latest deploy"},
             {"action": "rolling_restart", "target": "inference-service", "rationale": "mitigate until fixed"},
             {"action": "raise_memory_limit_temporarily", "target": "inference-service", "params": {"current": "2Gi"}}]
@@ -492,9 +492,9 @@ def _fx_leak():
 
 if __name__ == "__main__":
     app = create_optimization_subgraph()
-    cases = {"1. Traffic-spike OOM (HPA pinned, tight cluster)": _fx_traffic,
-             "2. Alert on checkout, culprit is redis": _fx_dependency,
-             "3. Real leak: restart would 'work' for a few hours": _fx_leak}
+    cases = {"1. Traffic-spike OOM (HPA pinned, tight cluster)": optimizer_traffic_case,
+             "2. Alert on checkout, culprit is redis": optimizer_dependency_case,
+             "3. Real leak: restart would 'work' for a few hours": optimizer_leak_case}
     for title, fx in cases.items():
         print(f"\n{'=' * 8} {title}")
         sig, ttf = fx()

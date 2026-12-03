@@ -9,7 +9,7 @@ IMAGE_NAME="${IMAGE_NAME:-inference-service}"
 IMAGE_TAG="${IMAGE_TAG:-$(git rev-parse --short HEAD)}"
 HELM_RELEASE="${HELM_RELEASE:-inframind}"
 HELM_CHART_PATH="${HELM_CHART_PATH:-./helm/inframind}"
-K8S_NAMESPACE="${K8S_NAMESPACE:-inframind}"
+K8S_NAMESPACE="${K8S_NAMESPACE:-prod}"
 CONTEXT="${KUBE_CONTEXT:-$(kubectl config current-context)}"
 
 log()  { echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [INFO] $*"; }
@@ -45,6 +45,6 @@ helm upgrade --install "${HELM_RELEASE}" "${HELM_CHART_PATH}" \
 # ─── 5. Verify rollout ─────────────────────────────────────────────────────
 log "Verifying rollout..."
 kubectl --context="${CONTEXT}" -n "${K8S_NAMESPACE}" \
-  rollout status deployment/inference-deployment --timeout=3m
+  rollout status deployment/inference-service --timeout=3m
 
 log "Deployment complete ✓ → ${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"

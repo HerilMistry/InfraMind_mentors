@@ -1,7 +1,6 @@
 import html
 import json
 import os
-import random
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -11,7 +10,6 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 
-import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
@@ -62,8 +60,8 @@ def _init_state():
         "causal_graph":        {},
         "hitl_pending":        False,
         "hitl_approved":       None,
-        "metrics_history":     {k: deque(maxlen=60) for k in ["cpu", "memory", "latency", "error_rate"]},
-        "last_tick":           0,
+        "cluster_data":        None,
+        "last_cluster_refresh": 0,
         "chat_messages":       [],
         "pipeline_started":    False,
         "pipeline_result":     None,
@@ -147,23 +145,46 @@ def refresh_pipeline_status(force: bool = False):
         _sync_status_data(status_data)
 
 
+def refresh_cluster_data(force: bool = False):
+    now = time.time()
+    if not force and now - st.session_state["last_cluster_refresh"] < 5:
+        return
+    st.session_state["last_cluster_refresh"] = now
+    try:
+        response = requests.get(f"{API_BASE}/cluster", timeout=5)
+        response.raise_for_status()
+        st.session_state["cluster_data"] = response.json()
+    except requests.exceptions.RequestException as exc:
+        st.session_state["cluster_data"] = {"error": str(exc), "mode": "unavailable"}
+
+
+def submit_approval(approved: bool):
+    incident_id = st.session_state.get("incident_id")
+    if not incident_id:
+        st.error("No incident ID available.")
+        return
+    try:
+        response = requests.post(
+            f"{API_BASE}/approve/{incident_id}",
+            json={"approved": approved, "note": "Operator decision from InfraMind dashboard"},
+            timeout=30,
+        )
+        response.raise_for_status()
+        result = response.json()
+        st.session_state["hitl_pending"] = False
+        st.session_state["hitl_approved"] = approved
+        if result.get("pipeline_status"):
+            _sync_status_data(result["pipeline_status"])
+        else:
+            refresh_pipeline_status(force=True)
+        st.success("Approval submitted to backend." if approved else "Rejection submitted to backend.")
+    except requests.exceptions.RequestException as exc:
+        st.error(f"Backend approval request failed: {exc}")
+
+
 def _append_log(tag, msg):
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
     st.session_state["agent_logs"].append((ts, tag, msg))
-
-
-# ─── Metrics ──────────────────────────────────────────────────────────────────
-def _tick_metrics():
-    now = time.time()
-    if now - st.session_state["last_tick"] < 1:
-        return
-    st.session_state["last_tick"] = now
-    h = st.session_state["metrics_history"]
-    inc = st.session_state["incident_active"]
-    h["cpu"].append(round(random.gauss(78 if inc else 40, 6), 1))
-    h["memory"].append(round(random.gauss(0.88 if inc else 0.45, 0.04), 3))
-    h["latency"].append(round(random.gauss(340 if inc else 18, 12), 1))
-    h["error_rate"].append(round(random.gauss(0.12 if inc else 0.01, 0.005), 4))
 
 
 # ─── Groq Chatbot ─────────────────────────────────────────────────────────────
@@ -209,6 +230,10 @@ def call_groq(messages: list) -> str:
         return f"⚠️ Error: {str(e)}"
 
 
+# ─── Poll cluster before rendering sidebar ────────────────────────────────────
+refresh_cluster_data()
+cluster = st.session_state.get("cluster_data") or {}
+
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.markdown("""
@@ -221,26 +246,35 @@ with st.sidebar:
     </div>
     """, unsafe_allow_html=True)
 
-    st.markdown("""
+    nodes_ready = cluster.get("nodes_ready", 0)
+    nodes_total = cluster.get("nodes_total", 0)
+    pods_count = cluster.get("pods_count", 0)
+    agents_count = cluster.get("agents_count", 4)
+    healthy = cluster.get("healthy", False)
+    mode = cluster.get("mode", "unknown")
+    namespace = cluster.get("namespace", "unknown")
+    health_label = "healthy" if healthy else "degraded"
+    health_color = "#22C55E" if healthy else "#EF4444"
+    st.markdown(f"""
     <div class="cluster-card">
-        <h4>Live Cluster</h4>
+        <h4>Cluster Overview</h4>
         <div class="cluster-row">
             <div class="cluster-item">
-                <div class="val">3/3</div>
-                <div class="lbl">Nodes</div>
+                <div class="val">{nodes_ready}/{nodes_total}</div>
+                <div class="lbl">Nodes Ready</div>
             </div>
             <div class="cluster-item">
-                <div class="val">14</div>
+                <div class="val">{pods_count}</div>
                 <div class="lbl">Pods</div>
             </div>
             <div class="cluster-item">
-                <div class="val">4</div>
+                <div class="val">{agents_count}</div>
                 <div class="lbl">Agents</div>
             </div>
         </div>
         <div style="margin-top:10px;font-size:0.75rem;color:#8892AA;">
-            <span class="live-dot"></span>
-            <span>inframind namespace · healthy</span>
+            <span style="color:{health_color}">●</span>
+            {html.escape(str(namespace))} · {html.escape(str(mode))} · {health_label}
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -293,23 +327,27 @@ with st.sidebar:
     <a class="link-item" href="{API_BASE}/docs" target="_blank">📖 &nbsp;API Reference</a>
     """, unsafe_allow_html=True)
 
-# ─── Poll Backend Status & Update Metrics ─────────────────────────────────────
+# ─── Poll Backend ─────────────────────────────────────────────────────────────
 refresh_pipeline_status()
-_tick_metrics()
-h = st.session_state["metrics_history"]
+refresh_cluster_data()
+cluster = st.session_state.get("cluster_data") or {}
+metrics = cluster.get("metrics") or {}
+cpu_val = metrics.get("cpu")
+mem_val = metrics.get("memory_pressure")
+lat_val = metrics.get("latency_ms")
+err_val = metrics.get("error_rate")
 
 # ── Page Header ──
-cpu_val = h["cpu"][-1] if h["cpu"] else 40.0
-mem_val = h["memory"][-1] if h["memory"] else 0.45
-lat_val = h["latency"][-1] if h["latency"] else 18.0
-err_val = h["error_rate"][-1] if h["error_rate"] else 0.01
-
 inc_active = st.session_state["incident_active"]
 
 st.markdown("""
 <div class="page-title">Infrastructure Intelligence</div>
 <div class="page-sub">Real-time cognitive monitoring · Autonomous remediation · AI-powered insights</div>
 """, unsafe_allow_html=True)
+st.caption(
+    f"Backend: {API_BASE} | Mode: {cluster.get('mode', 'unknown')} | "
+    f"Namespace: {cluster.get('namespace', 'unknown')}"
+)
 
 st.write("Pipeline Status:", st.session_state["pipeline_status"])
 
@@ -323,20 +361,10 @@ tab_overview, tab_pipeline, tab_inference, tab_chat = st.tabs([
 # ═══════════════════════════════════════════════════════
 with tab_overview:
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("CPU Usage", f"{cpu_val:.1f}%", delta=f"{cpu_val-40:.1f}%")
-    c2.metric("Memory Pressure", f"{mem_val*100:.1f}%", delta=f"{(mem_val-0.45)*100:.1f}%")
-    c3.metric("Latency (p99)", f"{lat_val:.0f} ms", delta=f"{lat_val-18:.0f} ms")
-    c4.metric("Error Rate", f"{err_val*100:.2f}%", delta=f"{(err_val-0.01)*100:.2f}%")
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    if h["cpu"]:
-        df_hist = pd.DataFrame({
-            "CPU %": list(h["cpu"]),
-            "Memory %": [v * 100 for v in h["memory"]],
-            "Latency (ms)": list(h["latency"]),
-        })
-        st.line_chart(df_hist, use_container_width=True, height=220)
+    c1.metric("CPU Usage", f"{cpu_val:.1f}%" if cpu_val is not None else "N/A")
+    c2.metric("Memory Pressure", f"{mem_val * 100:.1f}%" if mem_val is not None else "N/A")
+    c3.metric("Latency (p99)", f"{lat_val:.1f} ms" if lat_val is not None else "N/A")
+    c4.metric("Error Rate", f"{err_val * 100:.2f}%" if err_val is not None else "N/A")
 
     st.markdown("<br>", unsafe_allow_html=True)
 
@@ -403,16 +431,10 @@ with tab_overview:
             st.warning("⚠️ **Human-in-the-Loop: Approval Required**")
             b1, b2 = st.columns(2)
             if b1.button("✅ Approve & Acknowledge", type="primary", use_container_width=True):
-                st.session_state["hitl_pending"] = False
-                st.session_state["hitl_approved"] = True
-                st.session_state["incident_active"] = False
-                _append_log("[Recovery]", "HITL approval recorded by operator.")
+                submit_approval(True)
                 st.rerun()
             if b2.button("❌ Reject", use_container_width=True):
-                st.session_state["hitl_pending"] = False
-                st.session_state["hitl_approved"] = False
-                st.session_state["incident_active"] = False
-                _append_log("[Recovery]", "HITL action REJECTED by operator.")
+                submit_approval(False)
                 st.rerun()
 
     with right:
@@ -463,6 +485,8 @@ with tab_pipeline:
                 st.markdown(f'<div class="flow-row"><span class="step-done">✅ {icon} {label}</span></div>', unsafe_allow_html=True)
             elif current == stage_key:
                 st.markdown(f'<div class="flow-row"><span class="step-active">⚡ {icon} {label} — running...</span></div>', unsafe_allow_html=True)
+            elif st.session_state.get("pipeline_status") in ("done", "error"):
+                st.markdown(f'<div class="flow-row"><span class="step-pending">— {icon} {label} — not run</span></div>', unsafe_allow_html=True)
             else:
                 st.markdown(f'<div class="flow-row"><span class="step-pending">◯ {icon} {label}</span></div>', unsafe_allow_html=True)
             st.markdown('<div style="margin-left:16px;color:#2D3748;font-size:0.8rem;padding:2px 0;">│</div>', unsafe_allow_html=True)
@@ -482,6 +506,34 @@ with tab_pipeline:
                 for effect in effects:
                     edge_label = html.escape(f"{cause}  →  {effect}")
                     st.markdown(f'<div class="causal-node">⚡ {edge_label}</div>', unsafe_allow_html=True)
+
+        pipeline_result = st.session_state.get("pipeline_result") or {}
+        actual_result = pipeline_result.get("result") or {}
+        if actual_result:
+            st.markdown("---")
+            st.subheader("🧠 Actual Agent Outputs")
+            st.markdown("**Monitoring Agent**")
+            st.write("Incident declared:", actual_result.get("incident_declared", "Not available"))
+            st.write("Risk score:", actual_result.get("risk_score"))
+            st.write("Time to failure:", actual_result.get("ttf_estimate"))
+            st.write("Active patterns:", actual_result.get("active_patterns"))
+            with st.expander("🔍 RCA Agent Output"):
+                st.json(actual_result.get("rca_report") or {})
+            rca_report = actual_result.get("rca_report") or {}
+            rca_evidence = rca_report.get("evidence") or rca_report.get("evidence_pool")
+            if rca_evidence:
+                with st.expander("📎 RCA Evidence"):
+                    st.json(rca_evidence)
+            with st.expander("⚖️ Optimization Agent Output"):
+                st.json(actual_result.get("opt_report") or {})
+            with st.expander("⚕️ Recovery Agent Output"):
+                st.json(actual_result.get("recovery_report") or {})
+            st.markdown("**Execution State**")
+            execution_fields = [
+                "validation_status", "dry_run_success", "execution_success",
+                "verification_success", "escalation_flag", "consensus_state",
+            ]
+            st.json({field: actual_result.get(field) for field in execution_fields})
 
     with right_p:
         st.markdown("""

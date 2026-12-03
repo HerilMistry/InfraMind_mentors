@@ -2,7 +2,7 @@ apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
   name: inference-servicemonitor
-  namespace: default
+  namespace: prod
   labels:
     release: prometheus
 spec:
@@ -15,4 +15,4 @@ spec:
     interval: 15s
   namespaceSelector:
     matchNames:
-    - default
+    - prod

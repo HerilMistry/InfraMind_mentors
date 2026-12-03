@@ -1,58 +1,54 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-config
+  namespace: prod
+data:
+  MODEL_NAME: "dummy"
+---
 apiVersion: apps/v1
 kind: Deployment
-
 metadata:
-  name: inference-deployment
-
+  name: inference-service
+  namespace: prod
+  labels:
+    app: inference-service
 spec:
-  replicas: 1
-
+  replicas: 2
   selector:
     matchLabels:
       app: inference-service
-
   template:
     metadata:
       labels:
         app: inference-service
-
     spec:
-      envFrom:
-      - configMapRef:
-          name: model-config
       containers:
       - name: inference-service
-        image: inframind-inference:latest
-        imagePullPolicy: Never
+        image: inframind/inference-service:latest
+        imagePullPolicy: IfNotPresent
+        envFrom:
+        - configMapRef:
+            name: model-config
         ports:
-        - containerPort: 8000
+        - name: http
+          containerPort: 8000
         resources:
-          limits:
-            cpu: "500m"
-            memory: "512Mi"
           requests:
             cpu: "100m"
             memory: "128Mi"
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: 8000
-          initialDelaySeconds: 15
-          periodSeconds: 20
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
         readinessProbe:
           httpGet:
             path: /health
             port: 8000
           initialDelaySeconds: 5
           periodSeconds: 10
-      - name: phi3-micro
-        image: mcr.microsoft.com/phi3/phi3-mini-instruct:latest
-        imagePullPolicy: IfNotPresent
-        resources:
-          limits:
-            cpu: "500m"
-            memory: "256Mi"
-          requests:
-            cpu: "250m"
-            memory: "128Mi"
-        command: ["python", "-m", "phi3.server"]
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 15
+          periodSeconds: 20

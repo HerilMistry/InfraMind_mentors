@@ -4,7 +4,7 @@
 set -euo pipefail
 
 HELM_RELEASE="${HELM_RELEASE:-inframind}"
-K8S_NAMESPACE="${K8S_NAMESPACE:-inframind}"
+K8S_NAMESPACE="${K8S_NAMESPACE:-prod}"
 CONTEXT="${KUBE_CONTEXT:-$(kubectl config current-context)}"
 ROLLBACK_TO="${ROLLBACK_TO:-0}"   # 0 = previous revision
 
@@ -18,6 +18,6 @@ helm rollback "${HELM_RELEASE}" "${ROLLBACK_TO}" \
 
 log "Verifying rollback..."
 kubectl --context="${CONTEXT}" -n "${K8S_NAMESPACE}" \
-  rollout status deployment/inference-deployment --timeout=3m
+  rollout status deployment/inference-service --timeout=3m
 
 log "Rollback complete ✓"
